@@ -7,7 +7,7 @@ import time
 
 from pathlib import Path
 from ultralytics import YOLO
-
+from obstacle_prioritization import prioritize_obstacles
 
 # --------------------------------------------------
 # 1. PROJECT PATHS
@@ -482,8 +482,25 @@ try:
                 detected_objects
             )
 
+            # Convert existing detection format into the format
+            # expected by the prioritization module.
+            prioritization_input = []
+
+            for obstacle in potential_obstacles:
+
+             prioritization_input.append({
+                 **obstacle,
+                 "name": obstacle["object"]
+            })
+
+            # Prioritize navigation obstacles.
+            prioritized_obstacles = prioritize_obstacles(
+                prioritization_input
+            )
+
+            # Group prioritized obstacles by direction.
             directional_obstacles = group_obstacles_by_direction(
-                potential_obstacles
+                prioritized_obstacles
             )
 
             print("\nAll detected objects:")
@@ -491,6 +508,21 @@ try:
 
             print("\nPotential navigation obstacles:")
             print(potential_obstacles)
+
+            print("\nPrioritized Obstacles:")
+
+            for obstacle in prioritized_obstacles:
+
+                print(
+                    f"Rank: {obstacle['priority_rank']} | "
+                    f"Object: {obstacle['name']} | "
+                    f"Direction: {obstacle['direction']} | "
+                    f"Level: {obstacle['distance_level']} | "
+                    f"Priority Score: {obstacle['priority_score']} | "
+                    f"Primary: {obstacle['is_primary']}"
+                )
+
+                print("Alert:", obstacle["alert"])
 
             print("\nObstacles grouped by direction:")
 
