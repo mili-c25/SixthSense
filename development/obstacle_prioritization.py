@@ -1,4 +1,3 @@
-
 # obstacle_prioritization.py
 # SixthSense
 # Obstacle Prioritization & Distance-Level Classification
@@ -19,6 +18,29 @@ MEDIUM_THRESHOLD = 2.51
 # 2. DISTANCE-LEVEL CLASSIFICATION
 # --------------------------------------------------
 
+
+import math
+
+
+def _parse_finite_float(value):
+    """
+    Convert value to a finite float, or return None if invalid.
+    """
+
+    if isinstance(value, bool):
+        return None
+
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError,OverflowError):
+        return None
+
+    if not math.isfinite(parsed):
+        return None
+
+    return parsed
+
+
 def detect_distance_level(depth_score):
     """
     Classify an obstacle using its relative depth score.
@@ -26,17 +48,20 @@ def detect_distance_level(depth_score):
     CLOSE  : score >= 2.85
     MEDIUM : score >= 2.51 and score < 2.85
     FAR    : score < 2.51
+    UNKNOWN: invalid depth score
 
     These are experimental relative-depth categories,
     not physical distances in metres.
     """
 
-    depth_score = float(depth_score)
+    parsed_depth = _parse_finite_float(depth_score)
+    if parsed_depth is None:
+        return "UNKNOWN"
 
-    if depth_score >= CLOSE_THRESHOLD:
+    if parsed_depth >= CLOSE_THRESHOLD:
         return "CLOSE"
 
-    elif depth_score >= MEDIUM_THRESHOLD:
+    elif parsed_depth >= MEDIUM_THRESHOLD:
         return "MEDIUM"
 
     else:
@@ -51,12 +76,13 @@ def calculate_priority(obstacle):
     """
     Assign priority according to distance level.
 
-    CLOSE  = 3
-    MEDIUM = 2
-    FAR    = 1
+    CLOSE   = 3
+    MEDIUM  = 2
+    FAR     = 1
+    UNKNOWN = 0
     """
 
-    distance_level = obstacle["distance_level"]
+    distance_level = obstacle.get("distance_level")
 
     priority_map = {
         "CLOSE": 3,
@@ -76,12 +102,14 @@ def generate_alert(obstacle):
     Generate an alert according to distance level.
     """
 
-    name = obstacle["name"]
-    direction = obstacle["direction"].upper()
+    name = obstacle.get("name", "unknown")
+    direction = str(obstacle.get("direction", "unknown")).upper()
 
-    depth_score = float(obstacle["relative_depth"])
+    depth_score = _parse_finite_float(
+        obstacle.get("relative_depth")
+    )
 
-    distance_level = obstacle["distance_level"]
+    distance_level = obstacle.get("distance_level")
 
     if distance_level == "CLOSE":
         message = "WARNING: Close obstacle detected"
@@ -89,13 +117,22 @@ def generate_alert(obstacle):
     elif distance_level == "MEDIUM":
         message = "Obstacle at medium relative depth"
 
-    else:
+    elif distance_level == "FAR":
         message = "FAR obstacle detected"
+
+    else:
+        message = "UNKNOWN depth obstacle detected"
+
+    depth_text = (
+        f"{depth_score:.3f}"
+        if depth_score is not None
+        else "N/A"
+    )
 
     return (
         f"{message}: {name} "
         f"on the {direction} "
-        f"(Relative depth score: {depth_score:.3f})"
+        f"(Relative depth score: {depth_text})"
     )
 
 
@@ -108,6 +145,9 @@ def prioritize_obstacles(obstacles):
     Filter, classify and prioritize ALL valid detections.
 
     No top-3 or top-5 limit is applied here.
+    UNKNOWN depth obstacles are retained for diagnostics with
+    priority_score=0, priority_rank=None, priority=None, and
+    is_primary=False.
 
     Output fields:
         distance_level
@@ -126,12 +166,12 @@ def prioritize_obstacles(obstacles):
 
     for obstacle in obstacles:
 
-        confidence = float(
+        confidence = _parse_finite_float(
             obstacle.get("confidence", 0.0)
         )
 
-        # Ignore low-confidence detections
-        if confidence < CONFIDENCE_THRESHOLD:
+        # Ignore invalid or low-confidence detections
+        if confidence is None or confidence < CONFIDENCE_THRESHOLD:
             continue
 
         # Copy original detection data
@@ -140,7 +180,7 @@ def prioritize_obstacles(obstacles):
         # Classify relative depth
         processed_obstacle["distance_level"] = (
             detect_distance_level(
-                processed_obstacle["relative_depth"]
+                processed_obstacle.get("relative_depth")
             )
         )
 
@@ -157,15 +197,19 @@ def prioritize_obstacles(obstacles):
     # Sort obstacles by priority
     # ----------------------------------------------
 
-    # CLOSE first, then MEDIUM, then FAR.
-    # Within the same level, higher relative-depth
+    # CLOSE first, then MEDIUM, then FAR, then UNKNOWN.
+    # Within the same level, higher finite relative-depth
     # score comes first.
 
-    valid_obstacles.sort(
-        key=lambda item: (
+    def _sort_key(item):
+        depth = _parse_finite_float(item.get("relative_depth"))
+        return (
             item["priority_score"],
-            float(item["relative_depth"])
-        ),
+            depth if depth is not None else float("-inf")
+        )
+
+    valid_obstacles.sort(
+        key=_sort_key,
         reverse=True
     )
 
@@ -173,18 +217,24 @@ def prioritize_obstacles(obstacles):
     # Assign ranks and generate alerts
     # ----------------------------------------------
 
-    for rank, obstacle in enumerate(
-        valid_obstacles,
-        start=1
-    ):
+    next_rank = 1
 
-        obstacle["priority_rank"] = rank
+    for obstacle in valid_obstacles:
 
-        # Compatibility with existing test script
-        obstacle["priority"] = rank
+        if obstacle["distance_level"] == "UNKNOWN":
+            obstacle["priority_rank"] = None
+            obstacle["priority"] = None
+            obstacle["is_primary"] = False
+        else:
+            obstacle["priority_rank"] = next_rank
 
-        # Highest-ranked obstacle
-        obstacle["is_primary"] = (rank == 1)
+            # Compatibility with existing test script
+            obstacle["priority"] = next_rank
+
+            # Highest-ranked valid-depth obstacle
+            obstacle["is_primary"] = (next_rank == 1)
+
+            next_rank += 1
 
         obstacle["alert"] = generate_alert(
             obstacle
