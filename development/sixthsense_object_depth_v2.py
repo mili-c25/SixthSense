@@ -49,36 +49,58 @@ NAVIGATION_OBSTACLE_CLASSES = {
 # 2. LOAD MODELS
 # --------------------------------------------------
 
-print("\n========================================")
-print(" SIXTHSENSE OBJECT-DEPTH ASSOCIATION")
-print("========================================")
+yolo_model = None
+depth_session = None
 
-if not YOLO_PATH.exists():
-    raise FileNotFoundError(f"YOLO model not found: {YOLO_PATH}")
 
-if not DEPTH_PATH.exists():
-    raise FileNotFoundError(f"Depth model not found: {DEPTH_PATH}")
+def load_models():
 
-torch.set_num_threads(2)
+    global yolo_model, depth_session
 
-print("\nLoading YOLO...")
-yolo_model = YOLO(str(YOLO_PATH))
-print("YOLO loaded!")
+    # Avoid loading the models more than once.
+    if yolo_model is not None and depth_session is not None:
+        return
 
-print("\nLoading Depth Anything ONNX...")
+    print("\n========================================")
+    print(" SIXTHSENSE OBJECT-DEPTH ASSOCIATION")
+    print("========================================")
 
-options = ort.SessionOptions()
-options.intra_op_num_threads = 2
-options.inter_op_num_threads = 1
-options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if not YOLO_PATH.exists():
+        raise FileNotFoundError(
+            f"YOLO model not found: {YOLO_PATH}"
+        )
 
-depth_session = ort.InferenceSession(
-    str(DEPTH_PATH),
-    sess_options=options,
-    providers=["CPUExecutionProvider"]
-)
+    if not DEPTH_PATH.exists():
+        raise FileNotFoundError(
+            f"Depth model not found: {DEPTH_PATH}"
+        )
 
-print("Depth model loaded!")
+    torch.set_num_threads(2)
+
+    if yolo_model is None:
+
+        print("\nLoading YOLO...")
+        yolo_model = YOLO(str(YOLO_PATH))
+        print("YOLO loaded!")
+
+    if depth_session is None:
+
+        print("\nLoading Depth Anything ONNX...")
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        options.graph_optimization_level = (
+            ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        )
+
+        depth_session = ort.InferenceSession(
+            str(DEPTH_PATH),
+            sess_options=options,
+            providers=["CPUExecutionProvider"]
+        )
+
+        print("Depth model loaded!")
 
 
 # --------------------------------------------------
@@ -248,9 +270,9 @@ def associate_objects_with_depth(frame, depth_map, results):
         valid_depth = object_depth[np.isfinite(object_depth)]
 
         if valid_depth.size == 0:
-            continue
-
-        median_depth = float(np.median(valid_depth))
+            median_depth = None
+        else:
+            median_depth = float(np.median(valid_depth))
 
         # Determine horizontal direction.
         center_x = (x1 + x2) // 2
@@ -285,10 +307,17 @@ def associate_objects_with_depth(frame, depth_map, results):
             1
         )
 
+        depth_label = (
+            f"{median_depth:.2f}"
+            if median_depth is not None
+            else "UNKNOWN"
+        )
+
         label = (
             f"{object_name} | {direction} | "
-            f"Depth: {median_depth:.2f}"
+            f"Depth: {depth_label}"
         )
+        
 
         cv2.putText(
             annotated_frame,
@@ -303,10 +332,10 @@ def associate_objects_with_depth(frame, depth_map, results):
         print(
             f"Object: {object_name:15} "
             f"Direction: {direction:6} "
-            f"Relative depth score: {median_depth:.3f} "
+            f"Relative depth score: "
+            f"{median_depth if median_depth is not None else 'UNKNOWN'} "
             f"Confidence: {confidence:.2f}"
         )
-
     return annotated_frame, detected_objects
 
 
@@ -581,7 +610,7 @@ def decide_movement_direction(directional_obstacles):
 
         if side_choice == "RIGHT":
             return f"{prefix} - NO CLOSE OR MEDIUM OBSTACLE DETECTED ON RIGHT, VERIFY RIGHT BEFORE MOVEMENT"
-            
+        
         return f"{prefix} - CHECK LEFT OR RIGHT AND VERIFY PATH BEFORE MOVEMENT"
 
     # 4. CENTRE has NONE or FAR only, while side(s) have CLOSE, MEDIUM, or UNKNOWN.
@@ -637,185 +666,188 @@ def stabilize_movement_decision(
 # --------------------------------------------------
 # 10. START WEBCAM
 # --------------------------------------------------
+def run_webcam():
 
-print("\nConnecting webcam...")
+    load_models()
+    
+    print("\nConnecting webcam...")
 
-camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
+    camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
 
-if not camera.isOpened():
-    raise RuntimeError("Could not access webcam.")
+    if not camera.isOpened():
+        raise RuntimeError("Could not access webcam.")
 
-print("Webcam connected!")
-print("Press Q to exit.")
+    print("Webcam connected!")
+    print("Press Q to exit.")
 
 
-# --------------------------------------------------
-# 11. MAIN PROCESSING LOOP
-# --------------------------------------------------
+    # --------------------------------------------------
+    # 11. MAIN PROCESSING LOOP
+    # --------------------------------------------------
 
-frame_count = 0
-combined_view = None
+    frame_count = 0
+    combined_view = None
 
-try:
-    previous_decision = None
-    consecutive_count = 0
+    try:
+        previous_decision = None
+        consecutive_count = 0
 
-    while True:
+        while True:
 
-        success, frame = camera.read()
+            success, frame = camera.read()
 
-        if not success:
-            print("Could not capture frame.")
-            break
+            if not success:
+                print("Could not capture frame.")
+                break
 
-        frame_count += 1
+            frame_count += 1
 
-        if (frame_count - 1) % PROCESS_EVERY_N_FRAMES == 0:
+            if (frame_count - 1) % PROCESS_EVERY_N_FRAMES == 0:
 
-            start_time = time.time()
+                start_time = time.time()
 
-            # Run YOLO on the captured frame.
-            results = yolo_model.predict(
-                frame,
-                imgsz=416,
-                conf=0.25,
-                device="cpu",
-                verbose=False
-            )
+                # Run YOLO on the captured frame.
+                results = yolo_model.predict(
+                    frame,
+                    imgsz=416,
+                    conf=0.25,
+                    device="cpu",
+                    verbose=False
+                )
 
-            # Generate depth map from the same frame.
-            depth_map = estimate_depth(frame)
+                # Generate depth map from the same frame.
+                depth_map = estimate_depth(frame)
 
-            # Associate each detected object with its depth.
-            annotated_frame, detected_objects = associate_objects_with_depth(
-                frame,
-                depth_map,
-                results
-            )
+                # Associate each detected object with its depth.
+                annotated_frame, detected_objects = associate_objects_with_depth(
+                    frame,
+                    depth_map,
+                    results
+                )
 
-            
-            potential_obstacles = filter_navigation_obstacles(
-                detected_objects
-            )
+                
+                potential_obstacles = filter_navigation_obstacles(
+                    detected_objects
+                )
 
-            # Convert existing detection format into the format
-            # expected by the prioritization module.
-            prioritization_input = []
+                # Convert existing detection format into the format
+                # expected by the prioritization module.
+                prioritization_input = []
 
-            for obstacle in potential_obstacles:
+                for obstacle in potential_obstacles:
 
-             prioritization_input.append({
-                 **obstacle,
-                 "name": obstacle["object"]
-            })
+                    prioritization_input.append({
+                        **obstacle,
+                        "name": obstacle["object"]
+                    })
 
-            # Prioritize navigation obstacles.
-            prioritized_obstacles = prioritize_obstacles(
-                prioritization_input
-            )
+                # Prioritize navigation obstacles.
+                prioritized_obstacles = prioritize_obstacles(
+                    prioritization_input
+                )
 
-            # Group prioritized obstacles by direction.
-            directional_obstacles = group_obstacles_by_direction(
-                prioritized_obstacles,
-                frame_width=frame.shape[1]
-            )
+                # Group prioritized obstacles by direction.
+                directional_obstacles = group_obstacles_by_direction(
+                    prioritized_obstacles,
+                    frame_width=frame.shape[1]
+                )
 
-            print("\nAll detected objects:")
-            print(detected_objects)
+                print("\nAll detected objects:")
+                print(detected_objects)
 
-            print("\nPotential navigation obstacles:")
-            print(potential_obstacles)
+                print("\nPotential navigation obstacles:")
+                print(potential_obstacles)
 
-            print("\nPrioritized Obstacles:")
+                print("\nPrioritized Obstacles:")
 
-            for obstacle in prioritized_obstacles:
+                for obstacle in prioritized_obstacles:
+
+                    print(
+                        f"Rank: {obstacle['priority_rank']} | "
+                        f"Object: {obstacle['name']} | "
+                        f"Direction: {obstacle['direction']} | "
+                        f"Level: {obstacle['distance_level']} | "
+                        f"Priority Score: {obstacle['priority_score']} | "
+                        f"Primary: {obstacle['is_primary']}"
+                    )
+
+                    print("Alert:", obstacle["alert"])
+
+                print("\nObstacles grouped by direction:")
+
+                for direction, obstacles in directional_obstacles.items():
+                    print(f"{direction}: {obstacles}")
+
+                current_decision = decide_movement_direction(
+                directional_obstacles
+                )
+
+                movement_decision, previous_decision, consecutive_count = (
+                    stabilize_movement_decision(
+                        current_decision,
+                        previous_decision,
+                        consecutive_count
+                    )
+                )
+
+                print("\nSuggested Movement:")
+                print(movement_decision)
+
+                # Prepare depth visualization.
+                depth_normalized = cv2.normalize(
+                    depth_map,
+                    None,
+                    0,
+                    255,
+                    cv2.NORM_MINMAX
+                )
+
+                depth_normalized = depth_normalized.astype(np.uint8)
+
+                depth_colored = cv2.applyColorMap(
+                    depth_normalized,
+                    cv2.COLORMAP_INFERNO
+                )
+
+                inference_time = time.time() - start_time
+
+                # Display both panels.
+                combined_view = np.hstack(
+                    (annotated_frame, depth_colored)
+                )
+
+                cv2.putText(
+                    combined_view,
+                    f"Processing time: {inference_time:.2f}s",
+                    (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (255, 255, 255),
+                    2
+                )
 
                 print(
-                    f"Rank: {obstacle['priority_rank']} | "
-                    f"Object: {obstacle['name']} | "
-                    f"Direction: {obstacle['direction']} | "
-                    f"Level: {obstacle['distance_level']} | "
-                    f"Priority Score: {obstacle['priority_score']} | "
-                    f"Primary: {obstacle['is_primary']}"
+                    f"\nTotal processing time: {inference_time:.2f}s"
+                )
+                print("-" * 65)
+
+            if combined_view is not None:
+
+                cv2.imshow(
+                    "SixthSense - Object Depth Association",
+                    combined_view
                 )
 
-                print("Alert:", obstacle["alert"])
+            else:
 
-            print("\nObstacles grouped by direction:")
+                cv2.imshow("SixthSense - Starting...", frame)
 
-            for direction, obstacles in directional_obstacles.items():
-                print(f"{direction}: {obstacles}")
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
 
-            current_decision = decide_movement_direction(
-               directional_obstacles
-            )
+    finally:
 
-            movement_decision, previous_decision, consecutive_count = (
-                stabilize_movement_decision(
-                    current_decision,
-                    previous_decision,
-                    consecutive_count
-                )
-            )
+        camera.release()
+        cv2.destroyAllWindows()
 
-            print("\nSuggested Movement:")
-            print(movement_decision)
-
-            # Prepare depth visualization.
-            depth_normalized = cv2.normalize(
-                depth_map,
-                None,
-                0,
-                255,
-                cv2.NORM_MINMAX
-            )
-
-            depth_normalized = depth_normalized.astype(np.uint8)
-
-            depth_colored = cv2.applyColorMap(
-                depth_normalized,
-                cv2.COLORMAP_INFERNO
-            )
-
-            inference_time = time.time() - start_time
-
-            # Display both panels.
-            combined_view = np.hstack(
-                (annotated_frame, depth_colored)
-            )
-
-            cv2.putText(
-                combined_view,
-                f"Processing time: {inference_time:.2f}s",
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (255, 255, 255),
-                2
-            )
-
-            print(
-                f"\nTotal processing time: {inference_time:.2f}s"
-            )
-            print("-" * 65)
-
-        if combined_view is not None:
-
-            cv2.imshow(
-                "SixthSense - Object Depth Association",
-                combined_view
-            )
-
-        else:
-
-            cv2.imshow("SixthSense - Starting...", frame)
-
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
-
-finally:
-
-    camera.release()
-    cv2.destroyAllWindows()
-
-    print("\nObject-depth association test completed!")
+        print("\nObject-depth association test completed!")
