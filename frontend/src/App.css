@@ -822,3 +822,25 @@ td strong {
   font-size: 11px;
   width: 100%;
 }
+
+.live-camera-feed {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  background: #000;
+  position: relative;
+  z-index: 1;
+}
+
+.camera-placeholder {
+  position: relative;
+  overflow: hidden;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1;
+}

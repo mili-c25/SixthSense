@@ -2,254 +2,246 @@
 import { useState, useRef, useEffect } from 'react'
 import './App.css'
 
+const API = 'http://127.0.0.1:8000'
+const WS = 'ws://127.0.0.1:8000/ws/monitor'
+
 function App() {
   const [data, setData] = useState({
-    version: "1.0",
+    version: '1.0',
     timestamp: new Date().toISOString(),
     objects: [],
-    movement_warning: "WAITING FOR CAMERA"
+    movement_warning: 'WAITING FOR DETECTION'
   })
 
-  const [backendStatus, setBackendStatus] = useState('DISCONNECTED')
+  const [backendStatus, setBackendStatus] = useState('CONNECTING')
+  const [cameraStatus, setCameraStatus] = useState('STOPPED')
+  const [backgroundDetection, setBackgroundDetection] = useState(false)
+  const [monitorConnections, setMonitorConnections] = useState(0)
   const [detectionHistory, setDetectionHistory] = useState([])
   const [activeTab, setActiveTab] = useState('Overview')
-
-  const videoRef = useRef(null)
-  const streamRef = useRef(null)
-  const wsRef = useRef(null)
-  const sendingRef = useRef(false)
-
-  const [cameraActive, setCameraActive] = useState(false)
   const [cameraError, setCameraError] = useState('')
+  const [loading, setLoading] = useState(false)
 
-  // Start the user's camera
-  const startCamera = async () => {
-    try {
+  const wsRef = useRef(null)
+
+  const cameraActive = cameraStatus === 'RUNNING' ||
+    cameraStatus === 'STARTING'
+
+  // Update camera status from backend
+  const updateStatus = (result) => {
+    if (result.status) {
+      setCameraStatus(result.status)
+    }
+
+    if (typeof result.background_detection === 'boolean') {
+      setBackgroundDetection(result.background_detection)
+    }
+
+    if (typeof result.monitor_connections === 'number') {
+      setMonitorConnections(result.monitor_connections)
+    }
+
+    if (result.error) {
+      setCameraError(result.error)
+    } else if (result.status !== 'ERROR') {
       setCameraError('')
-
-      if (streamRef.current) {
-        stopCamera()
-      }
-
-      if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error('Camera access is not supported by this browser.')
-      }
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: true,
-        audio: false
-      })
-
-      streamRef.current = stream
-      setCameraActive(true)
-
-    } catch (error) {
-      console.error('Camera error:', error)
-
-      streamRef.current?.getTracks().forEach(track => track.stop())
-      streamRef.current = null
-
-      setCameraActive(false)
-
-      if (error.name === 'NotReadableError') {
-        setCameraError('Camera is already being used by another application.')
-      } else if (error.name === 'NotAllowedError') {
-        setCameraError('Camera permission denied. Allow camera access.')
-      } else {
-        setCameraError(error.message || 'Unable to access camera.')
-      }
     }
   }
 
-  // Stop the camera and backend connection
-  const stopCamera = () => {
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => track.stop())
-      streamRef.current = null
-    }
-
-    if (videoRef.current) {
-      videoRef.current.srcObject = null
-    }
-
-    if (wsRef.current) {
-      wsRef.current.close()
-      wsRef.current = null
-    }
-
-    setCameraActive(false)
-    setBackendStatus('DISCONNECTED')
-    setCameraError('')
-    sendingRef.current = false
-  }
-
-  // Attach the camera stream after the video element is rendered
+  // Connect to backend monitoring WebSocket
   useEffect(() => {
-    if (!cameraActive || !streamRef.current || !videoRef.current) {
-      return
+    let socket
+    let reconnectTimer
+    let cancelled = false
+
+    const connect = () => {
+      if (cancelled) return
+
+      socket = new WebSocket(WS)
+      wsRef.current = socket
+
+      socket.onopen = () => {
+        setBackendStatus('CONNECTED')
+      }
+
+      socket.onmessage = (event) => {
+        try {
+          const result = JSON.parse(event.data)
+
+          if (result.type === 'status') {
+            updateStatus(result)
+            return
+          }
+
+          if (result.type === 'detection') {
+            const updatedData = {
+              version: result.version || '1.0',
+              timestamp: result.timestamp || new Date().toISOString(),
+              objects: Array.isArray(result.objects) ? result.objects : [],
+              movement_warning: result.movement_warning || 'NO WARNING',
+              inference_time: result.inference_time,
+              directional_obstacles: result.directional_obstacles || {}
+            }
+
+            setData(updatedData)
+
+            setDetectionHistory(previous => [
+              {
+                timestamp: updatedData.timestamp,
+                objects: updatedData.objects,
+                movement_warning: updatedData.movement_warning
+              },
+              ...previous
+            ].slice(0, 50))
+          }
+        } catch (error) {
+          console.error('Monitoring data error:', error)
+        }
+      }
+
+      socket.onerror = () => {
+        setBackendStatus('ERROR')
+      }
+
+      socket.onclose = () => {
+        if (wsRef.current === socket) {
+          wsRef.current = null
+        }
+
+        if (!cancelled) {
+          setBackendStatus('DISCONNECTED')
+          reconnectTimer = setTimeout(connect, 3000)
+        }
+      }
     }
 
-    videoRef.current.srcObject = streamRef.current
-
-    videoRef.current.play().catch(error => {
-      console.error('Video playback error:', error)
-      setCameraError('Unable to display the camera feed.')
-    })
-  }, [cameraActive])
-
-  // Connect to the backend and send camera frames
-  useEffect(() => {
-    if (!cameraActive || !videoRef.current) {
-      return
-    }
-
-    const video = videoRef.current
-    const canvas = document.createElement('canvas')
-    const context = canvas.getContext('2d')
-
-    if (!context) {
-      console.error('Unable to initialize camera frame processing.')
-      return
-    }
-
-    let intervalId = null
-
-    const socket = new WebSocket(
-      'ws://127.0.0.1:8000/ws/detection'
-    )
-
-    wsRef.current = socket
-    socket.onopen = () => {
-      console.log('Connected to SixthSense backend.')
-      setBackendStatus('CONNECTED')
-    }
-
-    socket.onmessage = (event) => {
+    // Fetch initial backend status
+    const fetchStatus = async () => {
       try {
-        const result = JSON.parse(event.data)
+        const response = await fetch(`${API}/api/detection/status`)
 
-        if (result.error) {
-          console.error('Backend error:', result.error)
-          return
+        if (!response.ok) {
+          throw new Error('Unable to fetch backend status.')
         }
 
-        // Ignore acknowledgement messages, if the backend sends any
-        if (result.type === 'frame_skipped') {
-          return
-        }
-
-        const updatedData = {
-          version: result.version || '1.0',
-          timestamp: result.timestamp || new Date().toISOString(),
-          objects: Array.isArray(result.objects) ? result.objects : [],
-          movement_warning: result.movement_warning || 'NO WARNING',
-          inference_time: result.inference_time,
-          directional_obstacles: result.directional_obstacles || {}
-        }
-
-        setData(updatedData)
-
-        // Store each backend detection result
-        setDetectionHistory(previousHistory => [
-          {
-            timestamp: updatedData.timestamp,
-            objects: updatedData.objects,
-            movement_warning: updatedData.movement_warning
-          },
-          ...previousHistory
-        ].slice(0, 50))
-
+        updateStatus(await response.json())
+        setBackendStatus('CONNECTED')
       } catch (error) {
-        console.error('Error processing backend response:', error)
-      }
-    }
-
-    socket.onerror = (error) => {
-      console.error('WebSocket error:', error)
-      setBackendStatus('ERROR')
-    }
-
-    socket.onclose = () => {
-      console.log('Disconnected from SixthSense backend.')
-
-      if (wsRef.current === socket) {
-        wsRef.current = null
+        console.error(error)
         setBackendStatus('DISCONNECTED')
       }
     }
 
-    // Capture and transmit camera frames
-    intervalId = setInterval(() => {
-      if (
-        socket.readyState !== WebSocket.OPEN ||
-        video.readyState < 2 ||
-        !video.videoWidth ||
-        !video.videoHeight ||
-        sendingRef.current
-      ) {
-        return
-      }
+    fetchStatus()
+    connect()
 
-      sendingRef.current = true
-
-      canvas.width = video.videoWidth
-      canvas.height = video.videoHeight
-
-      context.drawImage(
-        video,
-        0,
-        0,
-        canvas.width,
-        canvas.height
-      )
-
-      canvas.toBlob((blob) => {
-        if (blob && socket.readyState === WebSocket.OPEN) {
-          socket.send(blob)
-        }
-
-        sendingRef.current = false
-      }, 'image/jpeg', 0.75)
-
-    }, 250)
-
-    // Cleanup WebSocket and frame transmission
     return () => {
-      if (intervalId) {
-        clearInterval(intervalId)
-      }
+      cancelled = true
+      clearTimeout(reconnectTimer)
 
-      sendingRef.current = false
-
-      if (wsRef.current === socket) {
-        wsRef.current = null
-      }
-
-      if (
+      if (socket && (
         socket.readyState === WebSocket.OPEN ||
         socket.readyState === WebSocket.CONNECTING
-      ) {
+      )) {
         socket.close()
       }
 
-      setBackendStatus('DISCONNECTED')
-    }
-  }, [cameraActive])
-
-  // Release camera resources when component is unmounted
-  useEffect(() => {
-    return () => {
-      streamRef.current?.getTracks().forEach(track => track.stop())
-      streamRef.current = null
-
-      if (wsRef.current) {
-        wsRef.current.close()
-        wsRef.current = null
-      }
+      wsRef.current = null
     }
   }, [])
 
-  // Clear current detection results
+  // Start Python camera service
+  const startDetection = async () => {
+    setLoading(true)
+    setCameraError('')
+
+    try {
+      const response = await fetch(`${API}/api/detection/start`, {
+        method: 'POST'
+      })
+
+      const result = await response.json()
+
+      if (!response.ok) {
+        throw new Error(result.detail || 'Unable to start detection.')
+      }
+
+      updateStatus(result)
+      setCameraStatus(result.status || 'STARTING')
+    } catch (error) {
+      console.error(error)
+      setCameraError(error.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Stop Python camera service
+  const stopDetection = async () => {
+    setLoading(true)
+    setCameraError('')
+
+    try {
+      const response = await fetch(`${API}/api/detection/stop`, {
+        method: 'POST'
+      })
+
+      const result = await response.json()
+
+      if (!response.ok) {
+        throw new Error(result.detail || 'Unable to stop detection.')
+      }
+
+      updateStatus(result)
+      setCameraStatus(result.status || 'STOPPED')
+
+      setData(previous => ({
+        ...previous,
+        objects: [],
+        movement_warning: 'DETECTION STOPPED'
+      }))
+    } catch (error) {
+      console.error(error)
+      setCameraError(error.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Enable or disable background detection
+  const toggleBackgroundDetection = async (enabled) => {
+    setLoading(true)
+    setCameraError('')
+
+    try {
+      const response = await fetch(`${API}/api/detection/background`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ enabled })
+      })
+
+      const result = await response.json()
+
+      if (!response.ok) {
+        throw new Error(result.detail || 'Unable to update background mode.')
+      }
+
+      setBackgroundDetection(result.background_detection)
+
+      if (result.camera) {
+        updateStatus(result.camera)
+      }
+    } catch (error) {
+      console.error(error)
+      setCameraError(error.message)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Clear displayed detection results
   const refreshData = () => {
     setData({
       version: '1.0',
@@ -257,7 +249,7 @@ function App() {
       objects: [],
       movement_warning: cameraActive
         ? 'WAITING FOR DETECTION'
-        : 'WAITING FOR CAMERA'
+        : 'DETECTION STOPPED'
     })
   }
 
@@ -284,7 +276,8 @@ function App() {
             className={`nav-item ${activeTab === item ? 'active' : ''}`}
             onClick={() => setActiveTab(item)}
           >
-            {item === 'Overview' ? '◈' : item === 'Detection History' ? '◷' : '⚙'}
+            {item === 'Overview' ? '◈' :
+              item === 'Detection History' ? '◷' : '⚙'}
             <span>{item}</span>
           </button>
         ))}
@@ -294,7 +287,7 @@ function App() {
             <span className="status-dot"></span>
             <div>
               <strong>System Online</strong>
-              <small>Local monitoring mode</small>
+              <small>Python monitoring mode</small>
             </div>
           </div>
           <p>SixthSense v1.0.0</p>
@@ -319,13 +312,18 @@ function App() {
           </div>
         </header>
 
+        {/* OVERVIEW */}
         {activeTab === 'Overview' && (
           <>
             <section className="welcome">
               <div>
                 <h2>AI Vision Monitoring</h2>
-                <p>Real-time obstacle awareness and intelligent navigation assistance.</p>
+                <p>
+                  Real-time obstacle awareness and intelligent
+                  navigation assistance.
+                </p>
               </div>
+
               <button className="refresh-btn" onClick={refreshData}>
                 ↻ Clear Data
               </button>
@@ -358,43 +356,44 @@ function App() {
               </div>
             </section>
 
-            {/* CAMERA AND WARNING */}
+            {/* CAMERA MONITORING AND WARNING */}
             <section className="dashboard-grid">
 
               <div className="panel camera-panel">
                 <div className="panel-heading">
                   <div>
                     <h3>Camera Monitoring</h3>
-                    <p>Visual detection interface</p>
+                    <p>Python camera service</p>
                   </div>
+
                   <span className="demo-tag">
-                    {cameraActive ? 'LIVE CAMERA' : 'STANDBY'}
+                    {cameraStatus}
                   </span>
                 </div>
 
                 <div className="camera-screen">
                   <div className="camera-overlay">
                     <span>CAM 01</span>
-                    <span>{cameraActive ? '● LIVE' : '● STANDBY'}</span>
+                    <span>
+                      {cameraActive ? '● RUNNING' : '● STOPPED'}
+                    </span>
                   </div>
 
-                  {cameraActive && (
-                    <video
-                      ref={videoRef}
-                      className="camera-video"
-                      autoPlay
-                      muted
-                      playsInline
-                    />
-                  )}
-
-                  {!cameraActive && (
-                    <div className="camera-placeholder">
-                      <div className="camera-icon">◉</div>
-                      <h3>Camera Feed</h3>
-                      <p>Start your camera to view live footage</p>
-                    </div>
-                  )}
+                  <div className="camera-placeholder">
+                    {cameraActive ? (
+                      <img
+                        src="http://127.0.0.1:8000/api/camera/stream"
+                        alt="Live webcam preview"
+                        className="live-camera-feed"
+                      />
+                    ) : (
+                      <>
+                        <div className="camera-icon">◉</div>
+                        <h3>Camera Standby</h3>
+                        <p>Start detection to activate the camera service.</p>
+                      </>
+                    )}
+                  </div>
 
                   <div className="camera-footer">
                     <span>AI VISION SYSTEM</span>
@@ -406,12 +405,20 @@ function App() {
 
                 <div className="camera-controls">
                   {!cameraActive ? (
-                    <button className="start-camera" onClick={startCamera}>
-                      ▶ Start Camera
+                    <button
+                      className="start-camera"
+                      onClick={startDetection}
+                      disabled={loading}
+                    >
+                      ▶ Start Detection
                     </button>
                   ) : (
-                    <button className="stop-camera" onClick={stopCamera}>
-                      ■ Stop Camera
+                    <button
+                      className="stop-camera"
+                      onClick={stopDetection}
+                      disabled={loading}
+                    >
+                      ■ Stop Detection
                     </button>
                   )}
 
@@ -424,8 +431,31 @@ function App() {
                   <span>Detection Engine</span>
                   <strong>YOLO + Depth Anything V2</strong>
                 </div>
+
+                <div className="camera-info">
+                  <span>Background Detection</span>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={backgroundDetection}
+                      onChange={event =>
+                        toggleBackgroundDetection(event.target.checked)
+                      }
+                      disabled={loading}
+                    />
+                    <strong>
+                      {backgroundDetection ? 'Enabled' : 'Disabled'}
+                    </strong>
+                  </label>
+                </div>
+
+                <div className="camera-info">
+                  <span>Camera Service</span>
+                  <strong>{cameraStatus}</strong>
+                </div>
               </div>
 
+              {/* MOVEMENT WARNING */}
               <div className="panel warning-panel">
                 <div className="panel-heading">
                   <div>
@@ -443,6 +473,7 @@ function App() {
 
                 <div className="direction-section">
                   <h4>Obstacle Directions</h4>
+
                   <div className="direction-grid">
                     {['LEFT', 'CENTRE', 'RIGHT'].map(direction => {
                       const detected = data.objects.some(
@@ -455,14 +486,13 @@ function App() {
                           className={`direction-box ${detected ? 'detected' : ''}`}
                         >
                           <span>
-                            {direction === 'LEFT'
-                              ? '←'
-                              : direction === 'RIGHT'
-                                ? '→'
-                                : '↑'}
+                            {direction === 'LEFT' ? '←' :
+                              direction === 'RIGHT' ? '→' : '↑'}
                           </span>
                           <small>{direction}</small>
-                          <strong>{detected ? 'DETECTED' : 'CLEAR'}</strong>
+                          <strong>
+                            {detected ? 'DETECTED' : 'CLEAR'}
+                          </strong>
                         </div>
                       )
                     })}
@@ -478,6 +508,7 @@ function App() {
                   <h3>Detected Objects</h3>
                   <p>Prioritised obstacle information</p>
                 </div>
+
                 <span className="count-tag">
                   {data.objects.length} OBJECTS
                 </span>
@@ -506,15 +537,19 @@ function App() {
                               <span className="primary-tag">PRIMARY</span>
                             )}
                           </td>
+
                           <td>
                             {((obj.confidence || 0) * 100).toFixed(0)}%
                           </td>
+
                           <td>{obj.direction}</td>
+
                           <td>
                             <span className={`distance ${(obj.distance_level || 'unknown').toLowerCase()}`}>
                               {obj.distance_level || 'UNKNOWN'}
                             </span>
                           </td>
+
                           <td>{obj.priority_score ?? '—'} / 3</td>
                           <td>#{obj.priority_rank ?? '—'}</td>
                         </tr>
@@ -531,7 +566,7 @@ function App() {
               </div>
             </section>
 
-            {/* ALERTS */}
+            {/* DETECTION ALERTS */}
             <section className="panel alerts-panel">
               <div className="panel-heading">
                 <div>
@@ -544,12 +579,16 @@ function App() {
                 data.objects.map((obj, index) => (
                   <div className="alert-row" key={index}>
                     <span className={`alert-dot ${(obj.distance_level || 'unknown').toLowerCase()}`}></span>
+
                     <div>
-                      <strong>{obj.alert || `${obj.name} detected`}</strong>
+                      <strong>
+                        {obj.alert || `${obj.name} detected`}
+                      </strong>
                       <p>
                         {obj.name} detected in {obj.direction?.toLowerCase()} direction
                       </p>
                     </div>
+
                     <span className="alert-rank">
                       #{obj.priority_rank ?? '—'}
                     </span>
@@ -570,6 +609,7 @@ function App() {
                 <h3>Detection History</h3>
                 <p>Live detection records from the backend</p>
               </div>
+
               <span className="count-tag">
                 {detectionHistory.length} RECORDS
               </span>
@@ -580,10 +620,10 @@ function App() {
                 <div key={`${record.timestamp}-${index}`}>
                   <div className="alert-row">
                     <span className="status-dot"></span>
+
                     <div>
-                      <strong>
-                        {record.movement_warning}
-                      </strong>
+                      <strong>{record.movement_warning}</strong>
+
                       <p>
                         {new Date(record.timestamp).toLocaleTimeString()}
                         {' · '}
@@ -602,7 +642,7 @@ function App() {
                 </div>
               ))
             ) : (
-              <p>No detection history available. Start the camera to begin.</p>
+              <p>No detection history available. Start detection to begin.</p>
             )}
           </section>
         )}
@@ -619,7 +659,7 @@ function App() {
 
             <div className="system-row">
               <span>Data Source</span>
-              <strong>Live Backend</strong>
+              <strong>Live Backend WebSocket</strong>
             </div>
 
             <div className="system-row">
@@ -629,7 +669,17 @@ function App() {
 
             <div className="system-row">
               <span>Camera</span>
-              <strong>{cameraActive ? 'Connected' : 'Not Connected'}</strong>
+              <strong>{cameraStatus}</strong>
+            </div>
+
+            <div className="system-row">
+              <span>Background Detection</span>
+              <strong>{backgroundDetection ? 'Enabled' : 'Disabled'}</strong>
+            </div>
+
+            <div className="system-row">
+              <span>Dashboard Connections</span>
+              <strong>{monitorConnections}</strong>
             </div>
 
             <div className="system-row">
