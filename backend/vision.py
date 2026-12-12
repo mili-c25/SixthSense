@@ -58,6 +58,17 @@ def process_frame(frame):
         device="cpu",
         verbose=False
     )
+    # DEBUG: Check raw YOLO detections
+    for result in results:
+        for box in result.boxes:
+            class_id = int(box.cls[0])
+            confidence = float(box.conf[0])
+            object_name = depth_pipeline.yolo_model.names[class_id]
+
+            print(
+                f"RAW YOLO: {object_name} | "
+                f"Confidence: {confidence:.2f}"
+            )
 
     # Depth estimation
     depth_map = depth_pipeline.estimate_depth(frame)

@@ -3,16 +3,25 @@ from fastapi.responses import StreamingResponse
 import asyncio
 import cv2
 import numpy as np
-
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
-
 from vision import initialize_models
 from camera_service import camera_service
-
+from fastapi.middleware.cors import CORSMiddleware
 
 app = FastAPI(title="SixthSense Backend")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -66,13 +75,22 @@ def home():
         "message": "SixthSense Backend is running",
         "status": "online"
     }
+
 @app.get("/api/camera/stream")
 def camera_stream():
 
     def generate():
-        while camera_service.get_status()["running"]:
+        while True:
+
+            camera_status = camera_service.get_status()["status"]
+
+            # Keep waiting while camera is starting or running.
+            if camera_status not in ("STARTING", "RUNNING"):
+                break
+
             frame = camera_service.get_latest_frame()
 
+            # Wait until the first camera frame becomes available.
             if frame is None:
                 time.sleep(0.05)
                 continue
@@ -88,8 +106,14 @@ def camera_stream():
 
     return StreamingResponse(
         generate(),
-        media_type="multipart/x-mixed-replace; boundary=frame"
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no"
+        }
     )
+
 
 # Start detection
 @app.post("/api/detection/start")
