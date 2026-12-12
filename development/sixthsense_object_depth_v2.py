@@ -1,4 +1,4 @@
-
+import json
 import cv2
 import numpy as np
 import torch
@@ -666,6 +666,95 @@ def stabilize_movement_decision(
 # --------------------------------------------------
 # 10. START WEBCAM
 # --------------------------------------------------
+
+def build_detection_payload(
+    frame,
+    prioritized_obstacles,
+    directional_obstacles,
+    movement_warning
+):
+    """
+    Convert AI pipeline results into a JSON-safe payload.
+    """
+
+    height, width = frame.shape[:2]
+
+    detections = []
+
+    for obstacle in prioritized_obstacles:
+
+        depth = _safe_finite_float(
+            obstacle.get("relative_depth")
+        )
+
+        bbox = obstacle.get("bbox")
+
+        safe_bbox = (
+            [int(value) for value in bbox]
+            if isinstance(bbox, (tuple, list)) and len(bbox) == 4
+            else None
+        )
+
+        confidence = _safe_finite_float(
+            obstacle.get("confidence")
+        )
+
+        detections.append({
+            "object": str(
+                obstacle.get("object", obstacle.get("name", "unknown"))
+            ),
+            "direction": str(obstacle.get("direction", "UNKNOWN")),
+            "confidence": confidence,
+            "bbox": safe_bbox,
+            "relative_depth": depth,
+            "distance_level": str(
+                obstacle.get("distance_level", "UNKNOWN")
+            ),
+            "priority_score": int(
+                obstacle.get("priority_score", 0)
+            ),
+            "priority_rank": obstacle.get("priority_rank"),
+            "priority": obstacle.get("priority"),
+            "is_primary": bool(
+                obstacle.get("is_primary", False)
+            ),
+            "alert": str(obstacle.get("alert", ""))
+        })
+
+    directional_summary = {}
+
+    for direction in ("LEFT", "CENTRE", "RIGHT"):
+
+        summary = _summarize_direction(
+            directional_obstacles.get(direction, [])
+        )
+
+        max_depth = _safe_finite_float(
+            summary.get("max_depth")
+        )
+
+        directional_summary[direction] = {
+            "status": summary["status"],
+            "max_relative_depth": max_depth
+        }
+
+    payload = {
+        "schema_version": "1.0",
+        "timestamp": time.time(),
+        "frame": {
+            "width": int(width),
+            "height": int(height)
+        },
+        "detections": detections,
+        "directional_summary": directional_summary,
+        "movement_warning": str(movement_warning)
+    }
+
+    return payload
+
+
+
+
 def run_webcam():
 
     load_models()
@@ -789,6 +878,23 @@ def run_webcam():
                         consecutive_count
                     )
                 )
+
+                                # Build JSON payload for backend integration.
+                detection_payload = build_detection_payload(
+                    frame,
+                    prioritized_obstacles,
+                    directional_obstacles,
+                    movement_decision
+                )
+
+                # Validate strict JSON serialization.
+                payload_json = json.dumps(
+                    detection_payload,
+                    indent=2,
+                    allow_nan=False
+                )
+
+                print("\nJSON PAYLOAD GENERATED SUCCESSFULLY")
 
                 print("\nSuggested Movement:")
                 print(movement_decision)
