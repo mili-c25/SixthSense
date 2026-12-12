@@ -4,6 +4,7 @@ import numpy as np
 import torch
 import onnxruntime as ort
 import time
+import httpx
 
 from pathlib import Path
 from ultralytics import YOLO
@@ -21,6 +22,8 @@ DEPTH_PATH = BASE_DIR / "depth" / "depth_anything_v2_vits_392.onnx"
 
 INPUT_SIZE = 392
 PROCESS_EVERY_N_FRAMES = 5
+
+BACKEND_URL = "http://127.0.0.1:8000/detections"
 
 # Potential navigation obstacles recognised by COCO YOLO
 
@@ -379,9 +382,11 @@ def _safe_finite_float(value):
     return parsed
 
 
+
 def _get_overlapping_directions(bbox, frame_width):
 
     width = _safe_finite_float(frame_width)
+
     if width is None or width <= 0:
         return []
 
@@ -390,31 +395,28 @@ def _get_overlapping_directions(bbox, frame_width):
 
     x1 = _safe_finite_float(bbox[0])
     x2 = _safe_finite_float(bbox[2])
+
     if x1 is None or x2 is None:
         return []
 
-    box_width = x2 - x1
-    if box_width <= 0:
+    if x2 <= x1:
         return []
+
+    # Find the horizontal centre of the bounding box.
+    box_centre = (x1 + x2) / 2.0
 
     first_boundary = width / 3.0
     second_boundary = 2.0 * width / 3.0
-    min_overlap = 0.10 * box_width
 
-    regions = (
-        ("LEFT", 0.0, first_boundary),
-        ("CENTRE", first_boundary, second_boundary),
-        ("RIGHT", second_boundary, width)
-    )
+    # Assign the obstacle to exactly one direction.
+    if box_centre < first_boundary:
+        return ["LEFT"]
 
-    matched = []
+    elif box_centre < second_boundary:
+        return ["CENTRE"]
 
-    for direction, start, end in regions:
-        overlap = min(x2, end) - max(x1, start)
-        if overlap > 0 and overlap >= min_overlap:
-            matched.append(direction)
-
-    return matched
+    else:
+        return ["RIGHT"]
 
 
 def group_obstacles_by_direction(potential_obstacles, frame_width=None):
@@ -666,6 +668,35 @@ def stabilize_movement_decision(
 # --------------------------------------------------
 # 10. START WEBCAM
 # --------------------------------------------------
+def send_detection_to_backend(payload, client):
+
+    try:
+        response = client.post(
+            BACKEND_URL,
+            json=payload
+        )
+
+        response.raise_for_status()
+
+        print("\nBACKEND STATUS: SUCCESS")
+        print("HTTP STATUS:", response.status_code)
+
+        return True
+
+    except httpx.HTTPStatusError as error:
+
+        print("\nBACKEND REJECTED PAYLOAD")
+        print("HTTP STATUS:", error.response.status_code)
+        print("DETAIL:", error.response.text)
+
+        return False
+
+    except httpx.RequestError as error:
+
+        print("\nBACKEND CONNECTION ERROR")
+        print("DETAIL:", error)
+
+        return False
 
 def build_detection_payload(
     frame,
@@ -768,6 +799,9 @@ def run_webcam():
 
     print("Webcam connected!")
     print("Press Q to exit.")
+
+    backend_client = httpx.Client(timeout=3.0)
+    print("Backend HTTP client initialized.")
 
 
     # --------------------------------------------------
@@ -895,6 +929,17 @@ def run_webcam():
                 )
 
                 print("\nJSON PAYLOAD GENERATED SUCCESSFULLY")
+                
+                # Send actual AI detection data to FastAPI.
+                backend_success = send_detection_to_backend(
+                    detection_payload,
+                    backend_client
+                )
+
+                if backend_success:
+                    print("LIVE BACKEND INTEGRATION: PASS")
+                else:
+                    print("LIVE BACKEND INTEGRATION: FAILED")
 
                 print("\nSuggested Movement:")
                 print(movement_decision)
@@ -948,12 +993,20 @@ def run_webcam():
 
                 cv2.imshow("SixthSense - Starting...", frame)
 
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
+            key = cv2.waitKey(10) & 0xFF
 
+            if key == ord("q") or key == ord("Q"):
+                print("\nQ pressed. Stopping webcam...")
+                break
     finally:
 
         camera.release()
+        backend_client.close()
         cv2.destroyAllWindows()
 
         print("\nObject-depth association test completed!")
+
+if __name__ == "__main__":
+    run_webcam()        
+
+
